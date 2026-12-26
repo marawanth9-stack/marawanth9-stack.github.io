@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Maro Winter</title>
+<meta name="description" content="Maro Winter لعبة تلج مجانية: دحرج كور التلج، ركّب رجل التلج، ونافس أصحابك على الترتيب.">
+<meta name="theme-color" content="#0a1430">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+html,body{user-select:none;margin:0;height:100%;overflow:hidden;font-family:Segoe UI,Tahoma,sans-serif}
+canvas{display:block;width:100%;height:100%;touch-action:none;user-select:none}
+nav{position:fixed;top:16px;right:16px;width:200px;display:flex;flex-direction:column;gap:8px;align-items:flex-start;color:#e8f0ff;font-size:14px;pointer-events:none}
+#panel{position:fixed;top:14px;left:50%;transform:translateX(-50%);width:240px;box-sizing:border-box;padding:10px 16px;text-align:center;color:#fff;background:linear-gradient(160deg,#4a2375,#1c2460);border:2px solid #f2c14e;border-radius:18px;box-shadow:0 8px 24px #0007}
+#score{font-size:44px;font-weight:700;line-height:1.2;color:#ffd966}
+#name{width:100%;box-sizing:border-box;font:inherit;text-align:center;border:0;border-radius:10px;padding:4px;background:#ffffff26;color:#fff}
+#name::placeholder{color:#d8d0ee}
+#board{margin:6px 0;padding:0;list-style:none;font-size:14px;max-height:32vh;overflow-y:auto}
+#board li{display:flex;justify-content:space-between;padding:1px 4px}
+#net{opacity:.7}
+button{pointer-events:auto;font:inherit;padding:8px 16px;border:0;border-radius:20px;background:#eef3ff;color:#16294d;cursor:pointer}
+h1{margin:0;font-size:18px;letter-spacing:1px}
+@media (max-width:700px){nav{top:auto;bottom:10px;left:10px;right:10px;width:auto;flex-direction:row;justify-content:center}nav span{display:none}#panel{top:8px;width:220px}#score{font-size:32px}#board{max-height:18vh}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<nav><button id="add">+ كورة</button><button id="reset">من جديد</button><span>اسحب من التلج تعمل كورة، وحط 3 فوق بعض</span></nav>
+<section id="panel"><h1>Maro Winter</h1><div id="score">0</div><input id="name" maxlength="14" placeholder="اكتب اسمك"><ol id="board"></ol><small id="net"></small><br><small>اسمك والاسكور بيظهروا للكل</small></section>
+<script>
+const cv = document.getElementById("c"), g = cv.getContext("2d");
+const bg = document.createElement("canvas"), b2 = bg.getContext("2d");
+const STEP = 5;
+let W, H, G, snow, flakes, balls = [], bits = [], held = null, press = null, ox = 0, oy = 0;
+const m = { x: innerWidth / 2, y: innerHeight / 2 };
+const $ = id => document.getElementById(id);
+const store = (k, v) => {
+  try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) {}
+  return null;
+};
+let me = store("name") || "أنا", players = {};
+try { players = JSON.parse(store("players")) || {}; } catch (e) {}
+if (!Object.hasOwn(players, me)) players[me] = Number(store("snowmen")) || 0;
+let pid = store("pid");
+if (!pid) { pid = Math.random().toString(36).slice(2, 10); store("pid", pid); }
+let looks = players[me];
+const save = () => { store("name", me); store("players", JSON.stringify(players)); };
+
+// الترتيب العالمي: كل النسخ بتشارك نفس القناة
+const TOPIC = "https://ntfy.sh/snowman-k7r2p9qx4mzt";
+let seen = {}, since = "all", ok = false;
+try { seen = JSON.parse(store("seen")) || {}; } catch (e) {}
+const keep = (k, name, score) => { if (!seen[k] || score > seen[k].score) seen[k] = { name, score }; };
+
+function render() {
+  $("score").textContent = players[me];
+  const all = { ...seen };
+  Object.entries(players).forEach(([name, score]) => all[pid + name] = { name, score });
+  const rows = Object.values(all).filter(p => p.score > 0).sort((a, b) => b.score - a.score).slice(0, 30);
+  $("board").replaceChildren(...rows.map((p, i) => {
+    const li = document.createElement("li"), a = document.createElement("span"), b = document.createElement("b");
+    a.dir = "auto"; a.textContent = (i + 1) + ". " + p.name; b.textContent = p.score;
+    li.append(a, b); return li;
+  }));
+  $("net").textContent = me === "أنا" ? "اكتب اسمك عشان تدخل الترتيب" : ok ? "ترتيب عالمي" : "مفيش اتصال بالترتيب";
+}
+
+// كل جهاز بيعيد نشر الترتيب اللي يعرفه، عشان اللي يدخل جديد يشوف الكل
+async function publish() {
+  if (me !== "أنا" && players[me]) keep(pid + me, me, players[me]);
+  const list = Object.entries(seen).sort((a, b) => b[1].score - a[1].score).slice(0, 30)
+    .map(([k, p]) => ({ k, name: p.name, score: p.score }));
+  if (!list.length) return;
+  try { await fetch(TOPIC, { method: "POST", body: JSON.stringify(list) }); } catch (e) {}
+}
+
+async function pull() {
+  try {
+    const res = await fetch(`${TOPIC}/json?poll=1&since=${since}`);
+    if (!res.ok) throw new Error(res.status);
+    (await res.text()).split("\n").forEach(line => {
+      try {
+        const x = JSON.parse(line);
+        if (x.event !== "message") return;
+        since = x.id;
+        const p = JSON.parse(x.message);
+        [].concat(p).forEach(q => {
+          if (q.k && q.score > 0) keep(String(q.k).slice(0, 40), String(q.name).slice(0, 14), Math.floor(Number(q.score)));
+        });
+      } catch (e) {}
+    });
+    ok = true; store("seen", JSON.stringify(seen));
+  } catch (e) { ok = false; }
+  render();
+}
+
+// كل اسم ليه اسكور لوحده
+function rename(v) {
+  v = v.trim() || "أنا";
+  if (v === me) return;
+  if (!Object.hasOwn(players, v)) {
+    players[v] = me === "أنا" ? players[me] : 0;
+    if (me === "أنا") delete players[me];
+  }
+  me = v; if (!Object.hasOwn(players, me)) players[me] = 0;
+  save(); render(); publish();
+}
+
+// كل رجل تلج جديد ليه شكل، وبيتحسب مرة واحدة
+function formed(top) {
+  top.look = ++looks;
+  const three = [top, top.on, top.on.on];
+  if (three.some(b => b.counted)) return;
+  three.forEach(b => b.counted = true);
+  players[me]++; save(); render(); publish();
+}
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const idx = x => clamp(Math.round(x / STEP), 0, snow.length - 1);
+const floorY = b => G - snow[idx(b.x)] - b.r + 4;
+const dot = (c, x, y, r, col) => { c.fillStyle = col; c.beginPath(); c.arc(x, y, r, 0, 7); c.fill(); };
+const poly = (c, col, pts) => { c.fillStyle = col; c.beginPath(); pts.forEach(p => c.lineTo(p[0], p[1])); c.fill(); };
+const level = b => b.on ? level(b.on) + 1 : 1;
+const kid = b => balls.find(o => o.on === b);
+const height = b => kid(b) ? 1 + height(kid(b)) : 1;
+const isAbove = (o, b) => !!o.on && (o.on === b || isAbove(o.on, b));
+const byLevel = () => [...balls].sort((a, c) => level(a) - level(c));
+const add = (x, y) => {
+  if (balls.length >= 60) return null;
+  const b = { x, y, r: 16, vx: 0, vy: 0, on: null };
+  balls.push(b);
+  return b;
+};
+
+function range(top, base, col, n) {
+  const w = W / n;
+  for (let i = -1; i <= n; i++) {
+    const px = (i + .5) * w + rand(-w * .2, w * .2), py = rand(top, (top + base) / 2), half = w * rand(.8, 1.1);
+    poly(b2, col, [[px - half, G], [px - half * .6, base], [px, py], [px + half * .6, base], [px + half, G]]);
+    const x = half * .18, y = (base - py) * .3;
+    poly(b2, "#cbdaf0", [[px, py], [px + x, py + y], [px + x * .35, py + y * .75], [px, py + y * 1.1], [px - x * .4, py + y * .7], [px - x, py + y]]);
+  }
+}
+
+function paintBg() {
+  const s = b2.createLinearGradient(0, 0, 0, H);
+  s.addColorStop(0, "#0a1430"); s.addColorStop(.55, "#294672"); s.addColorStop(1, "#8fabcf");
+  b2.fillStyle = s; b2.fillRect(0, 0, W, H);
+  for (let i = 0; i < 140; i++) dot(b2, rand(0, W), rand(0, H * .5), rand(.4, 1.3), "rgba(255,255,255,.7)");
+  [3, 2, 1.4].forEach(k => dot(b2, W * .18, H * .2, 36 * k, "rgba(220,232,255,.07)"));
+  dot(b2, W * .18, H * .2, 36, "#eef3ff");
+  range(H * .42, H * .64, "#4d6894", 5);
+  range(H * .57, H * .76, "#35507c", 7);
+}
+
+function resize() {
+  const d = window.devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  [[cv, g], [bg, b2]].forEach(([c, x]) => { c.width = W * d; c.height = H * d; x.setTransform(d, 0, 0, d, 0, 0); });
+  G = H - Math.max(90, H * .14);
+  snow = Array.from({ length: Math.ceil(W / STEP) + 1 }, () => rand(9, 12));
+  flakes = Array.from({ length: Math.round(W * H / 1700) }, () => ({ x: rand(0, W), y: rand(0, H), s: rand(.8, 2.4), v: rand(1.1, 2.6) }));
+  paintBg();
+}
+
+function burst(b) {
+  const reach = b.r * 2.2;
+  for (let i = 0; i < snow.length; i++) {
+    const d = Math.abs(i * STEP - b.x);
+    if (d < reach) snow[i] = Math.min(30, snow[i] + b.r * .15 * (1 + Math.cos(Math.PI * d / reach)));
+  }
+  for (let i = 0; i < b.r; i++)
+    bits.push({ x: b.x + rand(-b.r, b.r), y: b.y, vx: rand(-4, 4), vy: rand(-6, -1), s: rand(1, 4), t: rand(30, 70) });
+  balls.forEach(o => { if (o.on === b) o.on = null; });
+  balls = balls.filter(o => o !== b);
+}
+
+function roll(b) {
+  if (b.on) return;
+  if (b === held) { b.vx = (m.x + ox - b.x) * .3; b.vy = (m.y + oy - b.y) * .3; }
+  else {
+    b.vy += .5; b.vx *= .97;
+  }
+  b.x += b.vx; b.y += b.vy;
+  // مفيش حيطان: اللي يخرج من ناحية يرجع من التانية
+  if (b.x < -b.r) b.x = W + b.r; else if (b.x > W + b.r) b.x = -b.r;
+  const floor = floorY(b);
+  if (b !== held && b.vy >= 0) {
+    const t = balls.find(o => o !== b && o !== held && !kid(o) && !isAbove(o, b) && level(o) + height(b) <= 3 &&
+      Math.abs(b.x - o.x) < (o.r + b.r) * .6 && b.y < o.y && b.y + b.r >= o.y - o.r && b.y < floor - o.r * .5);
+    if (t) {
+      b.on = t; b.vx = b.vy = 0;
+      let top = b;
+      while (kid(top)) top = kid(top);
+      if (level(top) === 3) formed(top);
+      return;
+    }
+  }
+  if (b.y < floor - 2) return;
+  if (b !== held && b.vy > 24) return burst(b);
+  if (b.y > floor) { b.y = floor; b.vy = b !== held && b.vy > 4 ? -b.vy * .3 : 0; }
+  const speed = Math.min(Math.abs(b.vx), 10);
+  if (speed < .3 || kid(b)) return;
+  const half = Math.max(1, Math.round(b.r / STEP / 2)), c = idx(b.x);
+  for (let i = c - half; i <= c + half; i++)
+    if (snow[i] > 2) {
+      const take = Math.min(snow[i] - 2, speed * .12);
+      snow[i] -= take;
+      b.r = Math.sqrt(b.r * b.r + take * STEP * .4);
+    }
+}
+
+function update() {
+  flakes.forEach(f => { f.y += f.v; f.x += Math.sin(f.y / 40) * .3; if (f.y > G) { f.y = -5; f.x = rand(0, W); } });
+  for (let i = 0; i < snow.length; i++) if (snow[i] < 10) snow[i] += .03;
+  bits = bits.filter(p => { p.vy += .3; p.x += p.vx; p.y += p.vy; return --p.t > 0 && p.y < G; });
+  balls.slice().forEach(roll);
+  byLevel().forEach(b => { if (b.on) { b.x = b.on.x; b.y = b.on.y - (b.on.r + b.r) * .82; } });
+  balls.forEach((a, i) => balls.slice(i + 1).forEach(c => {
+    if (a.on || c.on || a === held || c === held || a.y < floorY(a) - 8 || c.y < floorY(c) - 8) return;
+    const d = c.x - a.x, over = (a.r + c.r) * .9 - Math.abs(d);
+    if (over > 0) { const s = (d < 0 ? -1 : 1) * over * .1; a.x -= s; c.x += s; }
+  }));
+}
+
+// لبس ووش رجل التلج
+function dress(t) {
+  const mid = t.on, r = t.r, q = mid.r, n = t.look, ink = "#222b3a", wood = "#5a3b28";
+  const color = ["#2f80ed", "#f2b705", "#8e5bd9", "#e8772e"][n % 4];
+  const X = k => t.x + r * k, Y = k => t.y + r * k;
+  const line = (col, w, pts) => {
+    g.strokeStyle = col; g.lineWidth = w; g.lineCap = "round";
+    g.beginPath(); pts.forEach(p => g.lineTo(p[0], p[1])); g.stroke();
+  };
+  [-1, 1].forEach(s => {
+    const hand = mid.y - [22, 42, 2][n % 3], half = (mid.y + hand) / 2;
+    line(wood, 4, [[mid.x + s * q * .85, mid.y], [mid.x + s * (q + 30), hand]]);
+    line(wood, 3, [[mid.x + s * (q + 15), half], [mid.x + s * (q + 30), half - 2]]);
+  });
+  [-.3, 0, .3].forEach(k => dot(g, mid.x, mid.y + q * k, q * .08, n % 2 ? color : ink));
+  if (n % 5) {
+    line(color, r * .28, [[X(-.65), Y(.8)], [X(0), Y(.95)], [X(.65), Y(.8)]]);
+    line(color, r * .22, [[X(.3), Y(.95)], [X(.45), Y(1.5)]]);
+  }
+  // العيون بتبص على الماوس
+  [-1, 1].forEach(s => {
+    const ex = X(s * .32), ey = Y(-.22), a = Math.atan2(m.y - ey, m.x - ex);
+    dot(g, ex, ey, r * .19, ink); dot(g, ex, ey, r * .16, "#fff");
+    dot(g, ex + Math.cos(a) * r * .07, ey + Math.sin(a) * r * .07, r * .09, ink);
+    if (n % 7 < 2) { g.strokeStyle = color; g.lineWidth = 2; g.beginPath(); g.arc(ex, ey, r * .27, 0, 7); g.stroke(); }
+  });
+  const side = m.x < t.x ? -1 : 1;
+  if (n % 3 === 2) dot(g, t.x, Y(.1), r * .15, "#f08a2c");
+  else poly(g, "#f08a2c", [[t.x, Y(-.06)], [X(side * (n % 3 ? 1.15 : .75)), Y(.12)], [t.x, Y(.22)]]);
+  if (n % 4 === 0) [-2, -1, 0, 1, 2].forEach(k => dot(g, X(k * .16), Y(.55 - k * k * .035), r * .055, ink));
+  else if (n % 4 === 1) { g.strokeStyle = ink; g.lineWidth = 3; g.beginPath(); g.arc(t.x, Y(.22), r * .36, .6, 2.54); g.stroke(); }
+  else if (n % 4 === 2) dot(g, t.x, Y(.52), r * .13, ink);
+  else line(ink, r * .15, [[X(-.42), Y(.46)], [X(0), Y(.34)], [X(.42), Y(.46)]]);
+
+  const hat = n % 5;
+  if (hat === 1) poly(g, "#8a94a6", [[X(-.72), Y(-.68)], [X(-.46), Y(-1.5)], [X(.46), Y(-1.5)], [X(.72), Y(-.68)]]);
+  if (hat === 2) {
+    g.fillStyle = color; g.beginPath(); g.arc(t.x, Y(-.62), r * .68, Math.PI, 0); g.fill();
+    line(color, r * .14, [[t.x, Y(-.65)], [X(side), Y(-.65)]]);
+  }
+  if (hat === 3) {
+    poly(g, ink, [[X(-.45), Y(-.82)], [X(-.45), Y(-1.65)], [X(.45), Y(-1.65)], [X(.45), Y(-.82)]]);
+    line(ink, r * .14, [[X(-.82), Y(-.82)], [X(.82), Y(-.82)]]);
+    line(color, r * .13, [[X(-.36), Y(-1.02)], [X(.36), Y(-1.02)]]);
+  }
+  if (hat === 4) {
+    for (let k = 0; k < 5; k++) dot(g, X(.5 + .2 * Math.cos(k * 1.256)), Y(-.85 + .2 * Math.sin(k * 1.256)), r * .16, color);
+    dot(g, X(.5), Y(-.85), r * .12, "#fff3b0");
+  }
+}
+
+function draw() {
+  g.drawImage(bg, 0, 0, W, H);
+  const s = g.createLinearGradient(0, G - 20, 0, H);
+  s.addColorStop(0, "#a5e4ea"); s.addColorStop(1, "#2f6f95");
+  poly(g, s, [[0, H], ...snow.map((h, i) => [i * STEP, G - h]), [snow.length * STEP, H]]);
+  byLevel().forEach(b => {
+    const c = g.createRadialGradient(b.x - b.r * .35, b.y - b.r * .35, b.r * .1, b.x, b.y, b.r);
+    c.addColorStop(0, "#fff"); c.addColorStop(1, "#adc3e4");
+    dot(g, b.x, b.y, b.r, c);
+  });
+  balls.forEach(b => { if (level(b) === 3) dress(b); });
+  bits.forEach(p => dot(g, p.x, p.y, p.s, "#fff"));
+  g.fillStyle = "rgba(255,255,255,.8)"; g.beginPath();
+  flakes.forEach(f => { g.moveTo(f.x + f.s, f.y); g.arc(f.x, f.y, f.s, 0, 7); });
+  g.fill();
+}
+
+// الكورة تتحرك بس لما تضغط عليها وتسحب
+cv.addEventListener("pointerdown", e => {
+  m.x = e.clientX; m.y = e.clientY;
+  let b = byLevel().reverse().find(o => Math.hypot(m.x - o.x, m.y - o.y) < Math.max(o.r + 4, e.pointerType === "touch" ? 30 : 0));
+  if (!b && m.y > G - 30) b = add(m.x, G - 20);
+  if (b) press = { b, x: m.x, y: m.y };
+});
+addEventListener("pointermove", e => {
+  m.x = e.clientX; m.y = e.clientY;
+  if (press && !held && Math.hypot(m.x - press.x, m.y - press.y) > 5) {
+    held = press.b; held.on = null; held.vx = held.vy = 0;
+    ox = held.x - press.x; oy = held.y - press.y;
+  }
+});
+const drop = () => { held = press = null; };
+addEventListener("pointerup", drop);
+addEventListener("pointercancel", drop);
+addEventListener("resize", resize);
+document.getElementById("add").onclick = () => add(rand(60, W - 60), G - 150);
+document.getElementById("reset").onclick = () => { balls = []; held = null; resize(); };
+
+let last = performance.now(), acc = 0;
+function loop(t) {
+  acc += clamp(t - last, 0, 100); last = t;
+  while (acc >= 16.7) { update(); acc -= 16.7; }
+  draw();
+  requestAnimationFrame(loop);
+}
+$("name").value = me === "أنا" ? "" : me;
+$("name").onchange = e => rename(e.target.value);
+render(); pull().then(publish); setInterval(pull, 15000); setInterval(publish, 1800000);
+resize();
+add(W * .4, G - 60);
+requestAnimationFrame(loop);
+if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js");
+</script>
+</body>
+</html>
